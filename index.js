@@ -52,13 +52,6 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn?.('antigravity-native: provider directory entry not registered', error)
       }
     }
-    console.error('[antigravity-debug] registered', JSON.stringify({
-      registerAdapter: typeof llm.registerAdapter,
-      registerModelDiscovery: typeof llm.registerModelDiscovery,
-      registerConfigurableProviders: typeof llm.registerConfigurableProviders,
-      directory: typeof llm.listConfigurableProviders === 'function' ? llm.listConfigurableProviders() : null,
-      providers: typeof llm.listProviders === 'function' ? llm.listProviders().map((p) => p.id) : null,
-    }))
     return () => {
       stopDiscovery?.()
       offer?.()
@@ -67,5 +60,3 @@ export function apply(ctx, config = {}) {
     }
   }, 'antigravity-native: provider')
 }
-
-export default apply
