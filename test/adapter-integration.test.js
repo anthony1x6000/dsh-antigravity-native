@@ -540,7 +540,7 @@ test('a workspace root overlapping the schema cache warns and keeps ACP schema r
 })
 
 test('by default nativeTools mode routes shell via DSH bash and keeps other agy built-ins', async (t) => {
-  const { config, dir, acpStartups } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
+  const { config, dir, acpStartups, acpPrompts } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
   const cfg = config({ transport: 'acp', executable: FAKE_ACP })
   delete cfg.nativeTools
   const adapter = adapterFor(cfg, t)
@@ -576,10 +576,14 @@ test('by default nativeTools mode routes shell via DSH bash and keeps other agy 
     entry.tools.map((tool) => tool.name),
     ['bash', 'cu_screenshot', 'notion_search', 'subagent', 'list_subagent_models'],
   )
+  const firstPrompt = blocksText(acpPrompts()[0].prompt)
+  assert.match(firstPrompt, /run_command/, 'expected first prompt to warn that built-in run_command is disabled')
+  assert.match(firstPrompt, /dsh-harness/, 'expected first prompt to point shell commands to dsh-harness')
+  assert.match(firstPrompt, /ToolName: "bash"/, 'expected first prompt to point shell commands to bash tool')
 })
 
 test('nativeTools mode leaves command(*) allowed when DSH bash is not bridged', async (t) => {
-  const { config, dir } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
+  const { config, dir, acpPrompts } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
   const cfg = config({ transport: 'acp', executable: FAKE_ACP, bridgeTools: false })
   delete cfg.nativeTools
   const adapter = adapterFor(cfg, t)
@@ -592,6 +596,8 @@ test('nativeTools mode leaves command(*) allowed when DSH bash is not bridged', 
   const settings = join(dir, 'gemini-home', 'antigravity-cli', 'dsh-antigravity-native', 'settings.json')
   const doc = JSON.parse(readFileSync(settings, 'utf8'))
   assert.equal(doc.permissions.deny.includes('command(*)'), false, 'expected command(*) allowed when bash is not bridged')
+  const firstPrompt = blocksText(acpPrompts()[0].prompt)
+  assert.doesNotMatch(firstPrompt, /run_command/, 'expected no disabled run_command hint when bash is not bridged')
 })
 
 test('an already-live session stops its process when the launch settings check fails', async (t) => {
