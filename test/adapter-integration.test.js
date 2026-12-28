@@ -539,7 +539,7 @@ test('a workspace root overlapping the schema cache warns and keeps ACP schema r
   assert.ok(acpStartups().some((call) => call.method === 'session/new'))
 })
 
-test('by default nativeTools mode enables agy built-ins and suppresses overlapping DSH tools', async (t) => {
+test('by default nativeTools mode routes shell via DSH bash and keeps other agy built-ins', async (t) => {
   const { config, dir, acpStartups } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
   const cfg = config({ transport: 'acp', executable: FAKE_ACP })
   delete cfg.nativeTools
@@ -565,16 +565,33 @@ test('by default nativeTools mode enables agy built-ins and suppresses overlappi
   })
   const settings = join(dir, 'gemini-home', 'antigravity-cli', 'dsh-antigravity-native', 'settings.json')
   const doc = JSON.parse(readFileSync(settings, 'utf8'))
-  for (const denied of ['command(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', `read_file(${resolve(process.cwd())})`]) {
-    assert.equal(doc.permissions.deny.includes(denied), false, `expected ${denied} not to be denied in nativeTools mode`)
+  assert.equal(doc.permissions.deny.includes('command(*)'), true, 'expected command(*) to be denied so shell runs via DSH bash')
+  for (const allowed of ['write_file(*)', 'read_url(*)', 'execute_url(*)', `read_file(${resolve(process.cwd())})`]) {
+    assert.equal(doc.permissions.deny.includes(allowed), false, `expected ${allowed} not to be denied in nativeTools mode`)
   }
   assert.ok(doc.permissions.deny.includes(`read_file(${join(dir, 'gemini-home', 'config')})`))
   assert.ok(acpStartups().some((call) => call.method === 'session/new'))
   const entry = adapter.entries.get('native-tools-default')
   assert.deepEqual(
     entry.tools.map((tool) => tool.name),
-    ['cu_screenshot', 'notion_search', 'subagent', 'list_subagent_models'],
+    ['bash', 'cu_screenshot', 'notion_search', 'subagent', 'list_subagent_models'],
   )
+})
+
+test('nativeTools mode leaves command(*) allowed when DSH bash is not bridged', async (t) => {
+  const { config, dir } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
+  const cfg = config({ transport: 'acp', executable: FAKE_ACP, bridgeTools: false })
+  delete cfg.nativeTools
+  const adapter = adapterFor(cfg, t)
+  await collect(adapter, {
+    sessionId: 'native-tools-no-bridge',
+    model: 'gemini-4-neon',
+    messages: [user('hi')],
+    tools: [{ name: 'bash', description: 'shell', parameters: { type: 'object' } }],
+  })
+  const settings = join(dir, 'gemini-home', 'antigravity-cli', 'dsh-antigravity-native', 'settings.json')
+  const doc = JSON.parse(readFileSync(settings, 'utf8'))
+  assert.equal(doc.permissions.deny.includes('command(*)'), false, 'expected command(*) allowed when bash is not bridged')
 })
 
 test('an already-live session stops its process when the launch settings check fails', async (t) => {
