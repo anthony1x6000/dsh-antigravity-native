@@ -33,6 +33,7 @@ test('selectBridgeTools suppresses overlapping DSH core tools in plugins mode an
     assert.equal(names.includes(suppressed), false, `expected overlapping tool "${suppressed}" to be suppressed`)
   }
   for (const kept of [
+    'bash',
     'cu_screenshot',
     'cu_mouse',
     'rw_exec',
@@ -54,10 +55,10 @@ test('selectBridgeTools suppresses overlapping DSH core tools in plugins mode an
 test('selectBridgeTools honors bridgeToolNames exceptions, coreTools override, and boolean modes', () => {
   const withException = selectBridgeTools(ALL_TOOLS, {
     bridgeTools: 'plugins',
-    bridgeToolNames: ['bash'],
+    bridgeToolNames: ['read'],
   }).map((t) => t.name)
-  assert.equal(withException.includes('bash'), true)
-  assert.equal(withException.includes('read'), false)
+  assert.equal(withException.includes('read'), true)
+  assert.equal(withException.includes('write'), false)
 
   const customCore = selectBridgeTools(ALL_TOOLS, {
     bridgeTools: 'plugins',
