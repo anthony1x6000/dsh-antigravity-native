@@ -353,6 +353,11 @@ async function handle(line) {
       return
     }
     case 'session/resume': {
+      if (process.env.FAKE_ACP_FAIL_RESUME === '1') {
+        record({ method: 'resume-refused', sessionId: params?.sessionId })
+        send({ jsonrpc: '2.0', id, error: { code: -32603, message: `Failed to read session ${params?.sessionId}; retry, or load it with session/load` } })
+        return
+      }
       current = typeof params?.sessionId === 'string' ? params.sessionId : `fake-acp-${++conversations}`
       prompts = 0
       captureMcpServers(params?.mcpServers)

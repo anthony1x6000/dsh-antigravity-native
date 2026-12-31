@@ -46,15 +46,14 @@ This is a port of the design shipped by [dsh-claude-agent](https://github.com/cl
   with first-in-first-out matching as the fallback for identical calls.
 - **History that resumes and survives rewrites.** The harness history is the
   source of truth; only what agy has not seen is sent, and the conversation
-  resumes across DSH restarts. The fingerprint covers the entire current
-  model-visible surface (including compaction checkpoints, pruned tool
-  results, edited turns, and injected context), so any compaction or edit
-  that changes an earlier message retires the agy conversation and replays
-  the current surface instead of leaving agy with stale history. Both
-  transports resume (ACP via `session/resume`, stream-json via
-  `--conversation`); a stale or failed resume falls back to replaying the
-  whole history in a fresh conversation. A changed system prompt always
-  forces a fresh replay. When a fresh replay (or a single oversized current
+  resumes across DSH restarts, so the model keeps reading from its warm
+  cache. DSH compaction, tool results DSH shortens later, a changed system
+  prompt (sent along with the next message) and passing failures all stay in
+  the same agy conversation. Only an edited or undone earlier message, a
+  compaction written by another provider, or a missing conversation (or one
+  that failed three times in a row) starts a new one with the current history.
+  Both transports resume (ACP via `session/resume`, stream-json via
+  `--conversation`). When a fresh replay (or a single oversized current
   request) is larger than agy's per-user-step ceiling, ACP seeds agy's
   conversation trajectory database directly and resumes it, so the full
   history arrives without model acknowledgement calls. If that database is
@@ -80,8 +79,8 @@ against live CLI builds, are documented in
   and checkpoints or drops history beyond it. Its server default is far below
   the window (512,000 tokens in agy's checkpointer config). agy has no way to
   turn this off, so the plugin sets the largest value agy accepts, `100%`. agy
-  then never compacts below the model's real window, and DSH's own
-  compaction stays the only mechanism in practice.
+  then never compacts below the model's real window on its own; DSH decides
+  when, and runs agy's `/compact` for it.
 - **Harness tools over MCP**: verbatim JSON Schemas, delivered through the
   per-session bridge; the parser accepts the known agy MCP tool-name shapes.
   Parallel and repeated tool announcements are preserved as separate calls,
@@ -289,12 +288,15 @@ the process available for a later turn. The transient "stream was
 interrupted" notice is dropped, and model prose that merely contains the
 emoji form `⚠️` remains ordinary chat.
 
-Compaction and other purpose-tagged calls (titles, summaries) always run in
-their own ephemeral process and never enter a warm conversation. A compaction
-request is built from the region being summarized, not the full live
-conversation, and a failed or aborted compaction must not leave the live agy
-conversation ahead of the DSH surface. Side calls do not modify the persisted
-conversation record. A changed tool surface retires the live process and
+DSH compaction runs agy's own `/compact` in the session's conversation (ACP).
+agy does not hand out its condensed history, so DSH's checkpoint is a short
+recap of the newest messages, cut without a model call; agy never receives it
+back. During a tool round the command waits for the next prompt. A failed
+compaction leaves the conversation and its record as they were. Messages agy
+has not seen (another provider wrote them), and every compaction on
+stream-json, are summarized in an ephemeral process instead. Other
+purpose-tagged calls (titles, summaries) always run in their own ephemeral
+process and never touch the conversation record. A changed tool surface retires the live process and
 resumes the recorded agy conversation so the MCP catalog is registered fresh.
 The same isolation applies behind the OpenAI wire: middleware-rewritten
 history is fed to the core as the current request, and wire-mode fingerprints
