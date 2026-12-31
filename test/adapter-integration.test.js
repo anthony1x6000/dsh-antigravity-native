@@ -1069,95 +1069,179 @@ test('the acp transport switches model and effort in the live session', async (t
   assert.deepEqual(models, ['gemini-4-neon-high', 'gemini-4-carbon-high'])
 })
 
-test('a compaction call runs ephemerally and leaves the warm session and record untouched', async (t) => {
-  const { config, acpStartups, acpPrompts } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
-  const adapter = adapterFor(config({ transport: 'acp', executable: FAKE_ACP }), t)
-  const first = await collect(adapter, {
-    sessionId: 'acp-compaction',
-    model: 'gemini-4-neon',
-    messages: [user('first')],
-    tools: TOOLS,
-  })
-  const before = { ...adapter.store.get('acp-compaction') }
-  const launchesBefore = acpStartups().filter((call) => call.method === 'argv').length
+const acp = (config) => config({ transport: 'acp', executable: FAKE_ACP })
+const checkpointOf = (chunks) => ({
+  role: 'user',
+  source: { kind: 'compact-checkpoint' },
+  content: [{ type: 'text', text: `<compacted-summary>${textOf(chunks)}</compacted-summary>` }],
+})
+const countOf = (calls, method) => calls.filter((call) => call.method === method).length
 
-  const summary = await collect(adapter, {
-    sessionId: 'acp-compaction',
-    purpose: 'compaction',
-    model: 'gemini-4-neon',
-    messages: [user('first'), assistant(textOf(first)), user('Summarize the conversation so far.')],
-    tools: TOOLS,
-  })
+test('DSH compaction runs /compact in the same conversation, before and after a restart', async (t) => {
+  const { config, acpStartups, acpPrompts } = sandbox(t)
+  let adapter = adapterFor(acp(config), t)
+  const ask = (messages, extra = {}) =>
+    collect(adapter, { sessionId: 'compact', model: 'gemini-4-neon', messages, tools: TOOLS, ...extra })
+  const compact = (span) => ask([...span, user('Summarize the conversation so far.')], { purpose: 'compaction' })
+  const prompts = () => acpPrompts().map((entry) => blocksText(entry.prompt))
+
+  const first = await ask([user('first')])
+  const second = await ask([user('first'), assistant(textOf(first)), user('second')])
+  const id = adapter.store.get('compact').conversationId
+
+  // DSH condenses the first exchange and keeps the second one.
+  const summary = await compact([user('first'), assistant(textOf(first))])
   assert.deepEqual(finishOf(summary), { kind: 'stop' })
-  assert.equal(
-    acpStartups().filter((call) => call.method === 'argv').length,
-    launchesBefore + 1,
-    'compaction never runs inside the warm conversation',
-  )
-  const prompts = acpPrompts().map((entry) => blocksText(entry.prompt))
-  assert.equal(prompts.length, 2, 'the compaction prompt was the only new prompt')
-  assert.match(prompts[1], /Summarize the conversation so far/)
-  const record = adapter.store.get('acp-compaction')
-  assert.equal(record.conversationId, before.conversationId)
-  assert.deepEqual(record.seen, before.seen, 'the side call does not mark its messages as seen')
-  assert.equal(record.interrupted, before.interrupted)
+  assert.match(textOf(summary), /first/)
+  assert.equal(prompts().at(-1), '/compact')
+  await compact([user('first'), assistant(textOf(first))])
+  assert.equal(prompts().filter((text) => text === '/compact').length, 1, 'one compaction until the next turn')
 
-  const next = await collect(adapter, {
-    sessionId: 'acp-compaction',
-    model: 'gemini-4-neon',
-    messages: [
-      user('first'),
-      assistant(textOf(first)),
-      user('Summarize the conversation so far.'),
-      assistant(textOf(summary)),
-      user('follow up'),
-    ],
-    tools: TOOLS,
-  })
-  assert.deepEqual(finishOf(next), { kind: 'stop' })
-  assert.equal(
-    acpStartups().filter((call) => call.method === 'argv').length,
-    launchesBefore + 1,
-    'the warm main process is still the one serving the next turn',
-  )
-  assert.equal(adapter.store.get('acp-compaction').conversationId, before.conversationId)
+  const surface = [checkpointOf(summary), user('second'), assistant(textOf(second))]
+  const third = await ask([...surface, user('third')])
+  assert.equal(prompts().at(-1), 'third', 'agy gets only the new message')
+  assert.equal(adapter.store.get('compact').conversationId, id)
+  assert.equal(countOf(acpStartups(), 'argv'), 1, 'one process served everything')
+
+  // The same after DSH restarted: the conversation is resumed for the command.
+  await adapter.dispose()
+  adapter = adapterFor(acp(config), t)
+  const again = await compact([...surface, user('third'), assistant(textOf(third))])
+  await ask([checkpointOf(again), user('fourth')])
+  assert.deepEqual(prompts().slice(-2), ['/compact', 'fourth'])
+  assert.equal(adapter.store.get('compact').conversationId, id)
+  assert.equal(countOf(acpStartups(), 'session/new'), 1, 'no second conversation')
 })
 
-test('a failed compaction never pollutes the warm conversation', async (t) => {
-  const { config, acpStartups } = sandbox(t, { FAKE_ACP_SCENARIO: 'thought' })
-  const adapter = adapterFor(config({ transport: 'acp', executable: FAKE_ACP }), t)
-  const first = await collect(adapter, {
-    sessionId: 'acp-compaction-fail',
-    model: 'gemini-4-neon',
-    messages: [user('first')],
-    tools: TOOLS,
+test('a checkpoint DSH did not use leaves the conversation usable', async (t) => {
+  const { config, acpPrompts, acpStartups } = sandbox(t)
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'compact-unused', model: 'gemini-4-neon', tools: TOOLS }
+  const first = await collect(adapter, { ...options, messages: [user('first')] })
+  const history = [user('first'), assistant(textOf(first))]
+  await collect(adapter, { ...options, purpose: 'compaction', messages: [...history, user('Summarize.')] })
+  await collect(adapter, { ...options, messages: [...history, user('second')] })
+  assert.equal(blocksText(acpPrompts().at(-1).prompt), 'second')
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
+})
+
+test('a failed compaction keeps the conversation and its record', async (t) => {
+  const { config, acpStartups } = sandbox(t, { FAKE_ACP_FAIL_PROMPT: '2' })
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'compact-fail', model: 'gemini-4-neon', tools: TOOLS }
+  const first = await collect(adapter, { ...options, messages: [user('first')] })
+  const before = { ...adapter.store.get('compact-fail') }
+  const history = [user('first'), assistant(textOf(first))]
+  await assert.rejects(
+    collect(adapter, { ...options, purpose: 'compaction', messages: [...history, user('Summarize.')] }),
+    /fake prompt failure/,
+  )
+  assert.deepEqual(adapter.store.get('compact-fail'), before)
+  await collect(adapter, { ...options, messages: [...history, user('follow up')] })
+  assert.equal(adapter.store.get('compact-fail').conversationId, before.conversationId)
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
+})
+
+test('messages agy never saw are summarized outside the conversation', async (t) => {
+  const { config, acpPrompts } = sandbox(t)
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'compact-unseen', model: 'gemini-4-neon', tools: TOOLS }
+  await collect(adapter, { ...options, messages: [user('first')] })
+  const before = { ...adapter.store.get('compact-unseen') }
+  const summary = await collect(adapter, {
+    ...options,
+    purpose: 'compaction',
+    messages: [user('first'), assistant('written by another model'), user('Summarize.')],
   })
-  const before = { ...adapter.store.get('acp-compaction-fail') }
-  const launchesBefore = acpStartups().filter((call) => call.method === 'argv').length
-  process.env.FAKE_ACP_FAIL_PROMPT = '1'
-  try {
-    await assert.rejects(
-      collect(adapter, {
-        sessionId: 'acp-compaction-fail',
-        purpose: 'compaction',
-        model: 'gemini-4-neon',
-        messages: [user('first'), assistant(textOf(first)), user('Summarize the conversation so far.')],
-        tools: TOOLS,
-      }),
-    )
-  } finally {
-    process.env.FAKE_ACP_FAIL_PROMPT = '0'
+  assert.deepEqual(finishOf(summary), { kind: 'stop' })
+  assert.match(blocksText(acpPrompts().at(-1).prompt), /Summarize\./)
+  assert.deepEqual(adapter.store.get('compact-unseen'), before)
+})
+
+test('compaction during a tool round waits for the next prompt', async (t) => {
+  const { config, acpPrompts, acpStartups } = sandbox(t, { FAKE_ACP_SCENARIO: 'tool', FAKE_ACP_TOOL_ARGS: '{"command":"ls"}' })
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'compact-parked', model: 'gemini-4-neon', tools: TOOLS }
+  const first = await collect(adapter, { ...options, messages: [user('old')] })
+  assert.deepEqual(finishOf(first), { kind: 'tool-calls' })
+  const call = toolCallsOf(first)[0]
+  const summary = await collect(adapter, { ...options, purpose: 'compaction', messages: [user('old'), user('Summarize.')] })
+  const reply = first.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
+  const surface = [
+    checkpointOf(summary),
+    { role: 'assistant', content: reply, source: { kind: 'model', provider: 'antigravity-native' } },
+    toolResult(call.id, 'listing'),
+  ]
+  const done = await collect(adapter, { ...options, messages: surface })
+  assert.deepEqual(finishOf(done), { kind: 'stop' })
+  // DSH shortened the old tool result in the meantime.
+  surface[2] = toolResult(call.id, '[pruned]')
+  await collect(adapter, { ...options, messages: [...surface, assistant(textOf(done)), user('next')] })
+  assert.deepEqual(acpPrompts().map((entry) => blocksText(entry.prompt)).slice(1), ['/compact', 'next'])
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
+})
+
+test('a new system prompt is sent into the same conversation once', async (t) => {
+  const { config, acpPrompts, acpStartups } = sandbox(t)
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'system-change', model: 'gemini-4-neon', tools: TOOLS }
+  const history = [user('first')]
+  for (const [system, next] of [['SYS-ONE', 'second'], ['SYS-TWO', 'third'], ['SYS-TWO', 'fourth']]) {
+    history.push(assistant(textOf(await collect(adapter, { ...options, system, messages: [...history] }))), user(next))
   }
-  assert.deepEqual(adapter.store.get('acp-compaction-fail'), before, 'failed side call did not rewrite the record')
-  const next = await collect(adapter, {
-    sessionId: 'acp-compaction-fail',
-    model: 'gemini-4-neon',
-    messages: [user('first'), assistant(textOf(first)), user('follow up')],
-    tools: TOOLS,
-  })
-  assert.deepEqual(finishOf(next), { kind: 'stop' })
-  assert.equal(acpStartups().filter((call) => call.method === 'argv').length, launchesBefore + 1)
-  assert.equal(adapter.store.get('acp-compaction-fail').conversationId, before.conversationId)
+  const prompts = acpPrompts().map((entry) => blocksText(entry.prompt))
+  assert.match(prompts[0], /SYS-ONE/)
+  assert.match(prompts[1], /system instructions changed[^]*SYS-TWO[^]*second/)
+  assert.equal(prompts[2], 'third')
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
+})
+
+test('a passing resume failure keeps the conversation, a lasting one replaces it', async (t) => {
+  const { config, acpStartups, acpPrompts } = sandbox(t)
+  const options = { sessionId: 'resume-fail', model: 'gemini-4-neon', tools: TOOLS }
+  let adapter = adapterFor(acp(config), t)
+  const first = await collect(adapter, { ...options, messages: [user('first')] })
+  const id = adapter.store.get('resume-fail').conversationId
+  await adapter.dispose()
+  const conversations = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'antigravity-cli', 'conversations')
+  mkdirSync(conversations, { recursive: true })
+  writeFileSync(join(conversations, `${id}.db`), '')
+
+  adapter = adapterFor(acp(config), t)
+  const messages = [user('first'), assistant(textOf(first)), user('second')]
+  process.env.FAKE_ACP_FAIL_RESUME = '1'
+  t.after(() => delete process.env.FAKE_ACP_FAIL_RESUME)
+  await assert.rejects(collect(adapter, { ...options, messages }), /Failed to read session/)
+  assert.equal(adapter.store.get('resume-fail').conversationId, id)
+  delete process.env.FAKE_ACP_FAIL_RESUME
+  const second = await collect(adapter, { ...options, messages })
+  assert.equal(blocksText(acpPrompts().at(-1).prompt), 'second')
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
+
+  await adapter.dispose()
+  adapter = adapterFor(acp(config), t)
+  process.env.FAKE_ACP_FAIL_RESUME = '1'
+  const more = { ...options, messages: [...messages, assistant(textOf(second)), user('third')] }
+  await assert.rejects(collect(adapter, more), /Failed to read session/)
+  await assert.rejects(collect(adapter, more), /Failed to read session/)
+  assert.deepEqual(finishOf(await collect(adapter, more)), { kind: 'stop' }, 'a broken conversation cannot block its session')
+  assert.equal(countOf(acpStartups(), 'session/new'), 2)
+})
+
+test('a retry after a failed turn resends its message in the same conversation', async (t) => {
+  const { config, acpStartups, acpPrompts } = sandbox(t, { FAKE_ACP_FAIL_PROMPT: '2' })
+  const adapter = adapterFor(acp(config), t)
+  const options = { sessionId: 'retry', model: 'gemini-4-neon', tools: TOOLS }
+  const first = await collect(adapter, { ...options, messages: [user('first')] })
+  const id = adapter.store.get('retry').conversationId
+  const conversations = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'antigravity-cli', 'conversations')
+  mkdirSync(conversations, { recursive: true })
+  writeFileSync(join(conversations, `${id}.db`), '')
+  const messages = [user('first'), assistant(textOf(first)), user('second')]
+  await assert.rejects(collect(adapter, { ...options, messages }), /fake prompt failure/)
+  await collect(adapter, { ...options, messages })
+  assert.deepEqual(acpPrompts().map((entry) => blocksText(entry.prompt)).slice(-2), ['second', 'second'])
+  assert.equal(countOf(acpStartups(), 'session/new'), 1)
 })
 
 test('an ephemeral setup failure reports the real error and releases resources', async (t) => {
